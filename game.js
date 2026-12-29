@@ -4,32 +4,52 @@ const { randomInt } = require('crypto');
 const TYPES = ['glass','saw','potion','ammo','coin','receipt','cuffs','joker','lighter','real','bell','hourglass','blur'];
 const POOL = ['glass','saw','potion','ammo','coin','cuffs','joker','bell','hourglass','blur'];  // 영수증에서 나올 수 있는 것
 const SLOTS = 4;
+// 데스매치: 목숨 1개, 탄환 15발. 목숨 1개에서는 의미가 없는 아이템은 빠진다
+const RULES = { normal:{ hp:5, chambers:6, out:[] }, dm:{ hp:1, chambers:15, out:['saw','potion','coin','lighter'] } };
 const LIMIT = 10000;
 const rand = n => randomInt(n);
 const coinFlip = () => rand(2) === 0;
 
 class Game {
-  constructor(n = 2) {
-    this.n = n;
-    this.hp = Array(n).fill(5);
+  constructor(n = 2, rule = 'normal') {
+    this.n = n; this.rule = RULES[rule] ? rule : 'normal';
+    Object.assign(this, { max:RULES[this.rule].hp, chambers:RULES[this.rule].chambers, out:RULES[this.rule].out });
+    this.hp = Array(n).fill(this.max);
     this.inv = Array.from({length:n}, () => Array(SLOTS).fill(null));
     this.turn = rand(n); this.sawed = false; this.cuffs = null;   // cuffs: { p, mate }
     this.known = Array(n).fill(false); this.shells = []; this.pos = 0; this.over = false;
     this.burn = 0; this.lighterOut = false; this.limit = null;    // limit: { p, left }
     this.events = [];
   }
-  start() { this.load(true); return this.flush(); }   // 첫 판에는 아이템이 없다
+  // 일반전의 첫 판에는 아이템이 없다. 데스매치는 한 발이면 끝나므로 시작할 때 지급한다
+  // first: 먼저 시작할 자리 (로비에서는 처음 앉은 사람)
+  start(first) {
+    if (Number.isInteger(first) && first >= 0 && first < this.n) this.turn = first;
+    this.load(true); if (this.rule === 'dm') this.supply(); return this.flush();
+  }
+  supply() {
+    const lists = {};
+    for (let p=0;p<this.n;p++) if (this.alive(p)) { const l = this.roll(p,2); if (l.length) lists[p] = l; }
+    if (Object.keys(lists).length) this.deal(lists);
+  }
+  // 아무것도 하지 않고 시간이 지나면 피해 없이 차례만 넘어간다
+  skip() {
+    if (this.over) return null;
+    const p = this.turn; this.sawed = false; this.pass(); this.emit('skip', { seat:p });
+    return this.flush();
+  }
+  sync() { this.emit('sync'); return this.flush(); }
   flush() { const e = this.events; this.events = []; return e; }
   emit(t, data = {}) {
-    this.events.push({ t, ...data, snap: structuredClone({ hp:this.hp, inv:this.inv, turn:this.turn, sawed:this.sawed,
+    this.events.push({ t, ...data, snap: structuredClone({ rule:this.rule, hp:this.hp, inv:this.inv, turn:this.turn, sawed:this.sawed,
       cuffs:this.cuffs, known:this.known, shells:this.shells, pos:this.pos, over:this.over, burn:this.burn, limit:this.limit }) });
   }
   alive(p) { return this.hp[p] > 0; }
   next(p) { for (let k=1;k<this.n;k++) { const q = (p+k) % this.n; if (this.alive(q)) return q; } return p; }
   load(first) {
-    const live = first ? 1 : 1 + rand(4);
-    const shells = Array.from({length:6}, (_,i) => i < live);
-    for (let i=5;i>0;i--) { const j = rand(i+1); [shells[i],shells[j]] = [shells[j],shells[i]]; }
+    const live = this.rule === 'dm' ? 4 + rand(5) : first ? 1 : 1 + rand(4);
+    const shells = Array.from({length:this.chambers}, (_,i) => i < live);
+    for (let i=this.chambers-1;i>0;i--) { const j = rand(i+1); [shells[i],shells[j]] = [shells[j],shells[i]]; }
     this.shells = shells; this.pos = 0; this.known.fill(false);
     this.inv = this.inv.map(row => row.map(it => it && it.fake ? null : it));
     this.emit('load', { live });
@@ -39,7 +59,7 @@ class Game {
     const list = [], taken = this.inv[p].map(Boolean), have = new Set(this.inv[p].filter(Boolean).map(it => it.type));
     for (let i=0;i<n;i++) {
       const slot = taken.indexOf(false); if (slot < 0) break;
-      const ok = TYPES.filter(t => !have.has(t) && !(t === 'lighter' && this.lighterOut)); if (!ok.length) break;
+      const ok = TYPES.filter(t => !have.has(t) && !this.out.includes(t) && !(t === 'lighter' && this.lighterOut)); if (!ok.length) break;
       const type = ok[rand(ok.length)];
       if (type === 'lighter') this.lighterOut = true;
       list.push({type, slot}); taken[slot] = true; have.add(type);
@@ -56,18 +76,18 @@ class Game {
     switch (it.type) {
       case 'glass': case 'joker': return !this.known[p];
       case 'saw': return !this.sawed;
-      case 'potion': return this.hp[p] < 5;
+      case 'potion': return this.hp[p] < this.max;
       case 'ammo': return this.pos > 0;
       case 'cuffs': return !this.cuffs || this.cuffs.p !== p;
       case 'lighter': return !this.burn;
-      case 'bell': case 'blur': return this.pos < 6;
+      case 'bell': case 'blur': return this.pos < this.chambers;
       case 'hourglass': return !this.limit;
       case 'receipt': case 'real': return true;
       default: return false;
     }
   }
   verdict() {
-    const n = this.liveLeft()*2 - (6 - this.pos);
+    const n = this.liveLeft()*2 - (this.chambers - this.pos);
     return n > 0 ? 'live' : n < 0 ? 'blank' : 'even';
   }
   blurry() {
@@ -86,13 +106,13 @@ class Game {
     if (type === 'potion' && this.hp[p] === 1) e.expired = true;
     else if (type === 'glass') this.known[p] = true;
     else if (type === 'saw') this.sawed = true;
-    else if (type === 'potion') this.hp[p] = Math.min(5, this.hp[p]+1);
+    else if (type === 'potion') this.hp[p] = Math.min(this.max, this.hp[p]+1);
     else if (type === 'ammo') {
       this.shells.shift(); this.pos--;
       this.shells.splice(this.pos + rand(this.shells.length - this.pos + 1), 0, live);
       this.known.fill(false);
     } else if (type === 'receipt' || type === 'real') {
-      const pool = POOL.filter(t => !this.has(p,t));
+      const pool = POOL.filter(t => !this.has(p,t) && !this.out.includes(t));
       e.got = pool[rand(pool.length)];
       this.inv[p][slot] = { type:e.got, fake:type === 'receipt' };
     } else if (type === 'cuffs') { e.other = this.next(p); this.cuffs = { p, mate:e.other }; }
@@ -145,10 +165,7 @@ class Game {
   }
   reload() {
     this.load(false);
-    if (this.burn) return;
-    const lists = {};
-    for (let p=0;p<this.n;p++) if (this.alive(p)) { const l = this.roll(p,2); if (l.length) lists[p] = l; }
-    if (Object.keys(lists).length) this.deal(lists);
+    if (!this.burn) this.supply();
   }
   // 모래시계 시간 초과
   timeout() {
@@ -188,7 +205,7 @@ function view(event, seat) {
   for (let i = known ? 1 : 0; i < hidden.length && live > 0; i++, live--) hidden[i] = true;
   // 남의 진짜·가짜 영수증은 같은 것으로 보인다
   const mask = (p, t) => p !== seat && t === 'real' ? 'receipt' : t;
-  e.s = { hp:byKey(p => snap.hp[p]), inv:byKey(p => snap.inv[p].map(it => it && { type:mask(p, it.type), fake: p === seat && it.fake })),
+  e.s = { rule:snap.rule, hp:byKey(p => snap.hp[p]), inv:byKey(p => snap.inv[p].map(it => it && { type:mask(p, it.type), fake: p === seat && it.fake })),
     turn:key(snap.turn), sawed:snap.sawed,
     cuffs: snap.cuffs ? key(snap.cuffs.p) : null, mate: snap.cuffs ? key(snap.cuffs.mate) : null,
     known:{ me:known }, burn:snap.burn, limit: snap.limit && { w:key(snap.limit.p), left:snap.limit.left },
